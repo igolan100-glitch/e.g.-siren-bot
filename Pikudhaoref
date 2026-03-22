@@ -1,0 +1,236 @@
+import os
+import json
+import asyncio
+import aiohttp
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+
+# ── CONFIG ──────────────────────────────────────────────────────────────────
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "YOUR_BOT_TOKEN_HERE")
+OREF_URL = "https://www.oref.org.il/WarningMessages/alert/alerts.json"
+OREF_HEADERS = {
+    "Referer": "https://www.oref.org.il/",
+    "X-Requested-With": "XMLHttpRequest",
+    "User-Agent": "Mozilla/5.0"
+}
+POLL_INTERVAL = 5  # seconds
+
+# ── USER SETTINGS STORAGE (in-memory, persists while bot runs) ──────────────
+# Format: { chat_id: { "position": 50, "polygon_size": "medium", "active": True } }
+user_settings = {}
+last_alert_ids = set()  # track seen alerts to avoid duplicate messages
+
+# ── PROBABILITY MODEL ────────────────────────────────────────────────────────
+def calc_probability(position_pct: int, polygon_size: str) -> int:
+    """
+    position_pct: 0 = deep center, 100 = edge
+    polygon_size: small | medium | large
+    Returns: integer probability (0-100) that siren WILL sound
+    """
+    size_modifier = {"small": 0.85, "medium": 0.70, "large": 0.55}.get(polygon_size, 0.70)
+    base_fp = 0.12 + (position_pct / 100) * 0.58
+    adjusted_fp = min(0.85, base_fp * (1 / size_modifier))
+    return round((1 - adjusted_fp) * 100)
+
+def position_label(pos: int) -> str:
+    if pos <= 20:   return "Deep Center"
+    if pos <= 45:   return "Center"
+    if pos <= 65:   return "Mid-Zone"
+    if pos <= 85:   return "Near Edge"
+    return "Edge / Boundary"
+
+def risk_emoji(prob: int) -> str:
+    if prob >= 75: return "🔴"
+    if prob >= 45: return "🟠"
+    return "🟢"
+
+# ── COMMANDS ─────────────────────────────────────────────────────────────────
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id not in user_settings:
+        user_settings[chat_id] = {"position": 50, "polygon_size": "medium", "active": True}
+
+    await update.message.reply_text(
+        "🚨 *OREF Siren Probability Bot*\n\n"
+        "I monitor the Home Front Command feed every 5 seconds.\n"
+        "When an alert fires, I'll tell you the probability that a siren will sound *at your location*.\n\n"
+        "*Commands:*\n"
+        "/position — set where you are in the alert polygon\n"
+        "/polygonsize — set how large the alert polygon is\n"
+        "/settings — view your current settings\n"
+        "/test — simulate an alert message\n"
+        "/stop — pause notifications\n"
+        "/resume — resume notifications",
+        parse_mode="Markdown"
+    )
+
+async def settings_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    s = user_settings.get(chat_id, {"position": 50, "polygon_size": "medium", "active": True})
+    prob = calc_probability(s["position"], s["polygon_size"])
+    await update.message.reply_text(
+        f"⚙️ *Your Settings*\n\n"
+        f"📍 Position: {position_label(s['position'])} ({s['position']}%)\n"
+        f"📐 Polygon size: {s['polygon_size'].capitalize()}\n"
+        f"🔔 Notifications: {'ON' if s['active'] else 'OFF'}\n\n"
+        f"With these settings, if an alert fires now:\n"
+        f"{risk_emoji(prob)} *{prob}% chance* a siren sounds at your location",
+        parse_mode="Markdown"
+    )
+
+async def position_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [InlineKeyboardButton("◉ Deep Center (0–20%)", callback_data="pos_10")],
+        [InlineKeyboardButton("● Center (20–45%)", callback_data="pos_33")],
+        [InlineKeyboardButton("◎ Mid-Zone (45–65%)", callback_data="pos_55")],
+        [InlineKeyboardButton("○ Near Edge (65–85%)", callback_data="pos_75")],
+        [InlineKeyboardButton("◌ Edge / Boundary (85–100%)", callback_data="pos_95")],
+    ]
+    await update.message.reply_text(
+        "📍 *Where are you in the alert polygon?*\n\nPick the option that best matches your position on the Home Front Command map:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown"
+    )
+
+async def polygonsize_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [InlineKeyboardButton("🔵 Small — Few cities / neighborhoods", callback_data="size_small")],
+        [InlineKeyboardButton("🟡 Medium — Regional area", callback_data="size_medium")],
+        [InlineKeyboardButton("🔴 Large — Wide area / many cities", callback_data="size_large")],
+    ]
+    await update.message.reply_text(
+        "📐 *How large is the alert polygon?*\n\nEstimate based on the colored zone in the app:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown"
+    )
+
+async def stop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id not in user_settings:
+        user_settings[chat_id] = {"position": 50, "polygon_size": "medium", "active": False}
+    else:
+        user_settings[chat_id]["active"] = False
+    await update.message.reply_text("🔕 Notifications paused. Use /resume to turn them back on.")
+
+async def resume_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id not in user_settings:
+        user_settings[chat_id] = {"position": 50, "polygon_size": "medium", "active": True}
+    else:
+        user_settings[chat_id]["active"] = True
+    await update.message.reply_text("🔔 Notifications resumed! I'm watching OREF.")
+
+async def test_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    s = user_settings.get(chat_id, {"position": 50, "polygon_size": "medium"})
+    await send_alert_message(ctx.application, chat_id, ["Tel Aviv", "Ramat Gan", "Givatayim"], s)
+
+# ── CALLBACK HANDLER ──────────────────────────────────────────────────────────
+async def button_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+
+    if chat_id not in user_settings:
+        user_settings[chat_id] = {"position": 50, "polygon_size": "medium", "active": True}
+
+    data = query.data
+    if data.startswith("pos_"):
+        pos = int(data.split("_")[1])
+        user_settings[chat_id]["position"] = pos
+        prob = calc_probability(pos, user_settings[chat_id]["polygon_size"])
+        await query.edit_message_text(
+            f"✅ Position set to *{position_label(pos)}*\n\n"
+            f"Current siren probability with your settings:\n"
+            f"{risk_emoji(prob)} *{prob}%*",
+            parse_mode="Markdown"
+        )
+    elif data.startswith("size_"):
+        size = data.split("_")[1]
+        user_settings[chat_id]["polygon_size"] = size
+        prob = calc_probability(user_settings[chat_id]["position"], size)
+        await query.edit_message_text(
+            f"✅ Polygon size set to *{size.capitalize()}*\n\n"
+            f"Current siren probability with your settings:\n"
+            f"{risk_emoji(prob)} *{prob}%*",
+            parse_mode="Markdown"
+        )
+
+# ── ALERT MESSAGE ─────────────────────────────────────────────────────────────
+async def send_alert_message(app, chat_id: int, areas: list, settings: dict):
+    pos = settings.get("position", 50)
+    size = settings.get("polygon_size", "medium")
+    prob = calc_probability(pos, size)
+    emoji = risk_emoji(prob)
+    fp = 100 - prob
+
+    areas_text = "\n".join(f"  • {a}" for a in areas[:8])
+    if len(areas) > 8:
+        areas_text += f"\n  • ...and {len(areas)-8} more"
+
+    msg = (
+        f"🚨 *OREF ALERT DETECTED*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"*Alert areas:*\n{areas_text}\n\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📍 Your position: {position_label(pos)}\n"
+        f"📐 Polygon size: {size.capitalize()}\n\n"
+        f"{emoji} *Siren probability: {prob}%*\n"
+        f"🔇 False alarm chance: {fp}%\n\n"
+        f"⚠️ *ALWAYS take cover regardless of probability.*"
+    )
+    try:
+        await app.bot.send_message(chat_id=chat_id, text=msg, parse_mode="Markdown")
+    except Exception as e:
+        print(f"Failed to message {chat_id}: {e}")
+
+# ── OREF POLLING LOOP ─────────────────────────────────────────────────────────
+async def poll_oref(app):
+    global last_alert_ids
+    print("🔍 Starting OREF polling...")
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                async with session.get(OREF_URL, headers=OREF_HEADERS, timeout=aiohttp.ClientTimeout(total=4)) as resp:
+                    text = await resp.text(encoding="utf-8-sig")
+                    text = text.strip()
+                    if text:
+                        data = json.loads(text)
+                        areas = data.get("data", [])
+                        alert_id = data.get("id", "")
+                        
+                        # Only fire if this is a new alert ID
+                        if areas and alert_id and alert_id not in last_alert_ids:
+                            last_alert_ids = {alert_id}  # reset, keep only latest
+                            print(f"🚨 New alert! ID={alert_id}, Areas={areas[:3]}")
+                            for chat_id, settings in user_settings.items():
+                                if settings.get("active", True):
+                                    await send_alert_message(app, chat_id, areas, settings)
+                    else:
+                        # No active alert — clear seen IDs so next alert fires fresh
+                        last_alert_ids = set()
+            except Exception as e:
+                print(f"Poll error: {e}")
+            await asyncio.sleep(POLL_INTERVAL)
+
+# ── MAIN ──────────────────────────────────────────────────────────────────────
+async def main():
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("settings", settings_cmd))
+    app.add_handler(CommandHandler("position", position_cmd))
+    app.add_handler(CommandHandler("polygonsize", polygonsize_cmd))
+    app.add_handler(CommandHandler("stop", stop_cmd))
+    app.add_handler(CommandHandler("resume", resume_cmd))
+    app.add_handler(CommandHandler("test", test_cmd))
+    app.add_handler(CallbackQueryHandler(button_handler))
+
+    # Start polling OREF in background
+    asyncio.create_task(poll_oref(app))
+
+    print("🤖 Bot is running...")
+    await app.run_polling()
+
+if __name__ == "__main__":
+    asyncio.run(main())
